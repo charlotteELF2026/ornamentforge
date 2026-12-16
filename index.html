@@ -893,6 +893,88 @@
     total();
   };
 
+  /* ---------- preview + colour estimate after a pick ----------------
+     Decoding and the colour estimate used to run on the main thread
+     straight from a base64 data URL, which froze the page for large
+     files. The estimate now decodes the file with createImageBitmap
+     (off the main thread where the browser supports it) and draws the
+     bitmap; the sampled pixels are the same, so the estimate is
+     unchanged. If createImageBitmap is missing or fails (older
+     browsers, some SVGs) it falls back to an <img>, as before.       */
+  var pickSeq = 0;
+  function releasePreview(){
+    if(st.objUrl){ try { URL.revokeObjectURL(st.objUrl); } catch(e){} st.objUrl = null; }
+  }
+  function decodeForEstimate(f, url){
+    if(typeof createImageBitmap === "function"){
+      return createImageBitmap(f).catch(function(){ return loadImg(url); });
+    }
+    return loadImg(url);
+  }
+  function loadImg(url){
+    return new Promise(function(resolve, reject){
+      var im = new Image();
+      im.onload = function(){ resolve(im); };
+      im.onerror = function(){ reject(new Error("decode failed")); };
+      im.src = url;
+    });
+  }
+  function showPreview(f, url, seq){
+    if(seq !== pickSeq) return;            // a newer file was picked meanwhile
+    st.url = url;
+    $("thumb").src = st.url;
+    $("thumb").style.display = "block";
+    decodeForEstimate(f, url).then(function(src){
+      var a = null;
+      try { if(seq === pickSeq) a = analyze(src); }
+      finally { if(src && typeof src.close === "function") src.close(); }
+      if(seq !== pickSeq) return;
+      applyEstimate(a);
+    }, function(){
+      if(seq !== pickSeq) return;
+      applyEstimate(null);
+    });
+  }
+  function applyEstimate(a){
+    st.detected = a;
+    if(a){
+      st.autoBand = bandFor(a.count);
+      st.band = st.autoBand;
+      $("swatches").innerHTML = a.swatches.map(function(c){
+        return '<i style="background:'+c+'"></i>';
+      }).join("");
+      $("detected").hidden = false;
+
+      if(a.strong){
+        // shading, gradients or a photograph: this genuinely needs redrawing
+        $("detTxt").innerHTML = "This looks like <b>a photo or shaded artwork</b> " +
+          "rather than a flat logo";
+        $("prep").checked = true;
+        st.prep = true;
+        $("prepBox").classList.add("on");
+        $("prepNote").hidden = false;
+        $("prepNote").textContent =
+          "Artwork like this has to be redrawn into solid color regions before it can " +
+          "print, so we've ticked artwork prep. Untick it if you think the file is " +
+          "already flat — we check every file by hand and will tell you before you pay.";
+      } else {
+        $("detTxt").innerHTML = "Estimated <b>" + a.count + " print color" +
+          (a.count===1 ? "" : "s") + "</b> in your artwork";
+        if(a.maybe){
+          // borderline: say so, but never tick a charge on a guess
+          $("prepNote").hidden = false;
+          $("prepNote").textContent =
+            "There's some soft shading or texture in this file. It may need prep work — " +
+            "we'll check it by hand and tell you before you pay. Nothing added for now.";
+        } else {
+          $("prepNote").hidden = true;
+        }
+      }
+      drawBands();
+    }
+    total();
+  }
+
   /* ---------- upload ---------- */
   function human(b){
     return b<1024 ? b+" B" : b<1048576 ? Math.round(b/1024)+" KB" : (b/1048576).toFixed(1)+" MB";
@@ -904,63 +986,28 @@
       $("err").textContent = "That file is over 20 MB. Compress it and try again.";
       return;
     }
+    var seq = ++pickSeq;
     st.file = f;
     $("fname").textContent = f.name;
     $("fsize").textContent = human(f.size);
     $("got").classList.add("on");
 
     if(/^image\//.test(f.type)){
-      var r = new FileReader();
-      r.onload = function(e){
-        st.url = e.target.result;
-        $("thumb").src = st.url;
-        $("thumb").style.display = "block";
-        var im = new Image();
-        im.onload = function(){
-          var a = analyze(im);
-          st.detected = a;
-          if(a){
-            st.autoBand = bandFor(a.count);
-            st.band = st.autoBand;
-            $("swatches").innerHTML = a.swatches.map(function(c){
-              return '<i style="background:'+c+'"></i>';
-            }).join("");
-            $("detected").hidden = false;
-
-            if(a.strong){
-              // shading, gradients or a photograph: this genuinely needs redrawing
-              $("detTxt").innerHTML = "This looks like <b>a photo or shaded artwork</b> " +
-                "rather than a flat logo";
-              $("prep").checked = true;
-              st.prep = true;
-              $("prepBox").classList.add("on");
-              $("prepNote").hidden = false;
-              $("prepNote").textContent =
-                "Artwork like this has to be redrawn into solid color regions before it can " +
-                "print, so we've ticked artwork prep. Untick it if you think the file is " +
-                "already flat — we check every file by hand and will tell you before you pay.";
-            } else {
-              $("detTxt").innerHTML = "Estimated <b>" + a.count + " print color" +
-                (a.count===1 ? "" : "s") + "</b> in your artwork";
-              if(a.maybe){
-                // borderline: say so, but never tick a charge on a guess
-                $("prepNote").hidden = false;
-                $("prepNote").textContent =
-                  "There's some soft shading or texture in this file. It may need prep work — " +
-                  "we'll check it by hand and tell you before you pay. Nothing added for now.";
-              } else {
-                $("prepNote").hidden = true;
-              }
-            }
-            drawBands();
-          }
-          total();
-        };
-        im.src = st.url;
-      };
-      r.readAsDataURL(f);
+      // Preview straight from the file. Reading it as a base64 data URL
+      // (the old way) built a string ~33% larger than the file on the main
+      // thread, and the browser then had to decode that string again.
+      releasePreview();
+      var url = null;
+      try { url = URL.createObjectURL(f); } catch(e){}
+      if(url){ st.objUrl = url; showPreview(f, url, seq); }
+      else {
+        var r = new FileReader();
+        r.onload = function(e){ showPreview(f, e.target.result, seq); };
+        r.readAsDataURL(f);
+      }
     } else {
       // SVG and anything else: no pixel estimate, so leave the band manual
+      releasePreview();
       $("thumb").style.display = "none";
       st.url = LOGO;
       $("detected").hidden = false;
@@ -984,6 +1031,8 @@
     if(e.dataTransfer.files[0]) take(e.dataTransfer.files[0]);
   });
   $("rmFile").onclick = function(){
+    pickSeq++;
+    releasePreview();
     st.file = null; st.detected = null; st.url = LOGO; st.autoBand = -1;
     $("file").value = "";
     $("got").classList.remove("on");
